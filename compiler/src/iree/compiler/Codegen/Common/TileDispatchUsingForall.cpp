@@ -187,7 +187,7 @@ static bool areAllStaticLoopBounds(scf::ForallOp forallOp) {
 /// i.e., scf.forall loops. The consumer fusion could fail even the `op`
 /// implements TilingInterface. E.g., linalg.pack op can only be fused as a
 /// consumer in perfect tiling scenario.
-static bool isAllowedToFailOnCunsumerFusion(Operation *op) {
+static bool isAllowedToFailOnConsumerFusion(Operation *op) {
   return isa<linalg::PackOp>(op);
 }
 
@@ -195,10 +195,13 @@ static bool isAllowedToFailOnCunsumerFusion(Operation *op) {
 /// loops, except the ops that are allowed to stay outside.
 static bool verifyComputeOpsAfterDistribution(FunctionOpInterface funcOp) {
   WalkResult res = funcOp.walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (funcOp == op) {
+      return WalkResult::advance();
+    }
     if (isa<scf::ForallOp>(op) || !isComputeOp(op)) {
       return WalkResult::skip();
     }
-    if (!isAllowedToFailOnCunsumerFusion(op)) {
+    if (!isAllowedToFailOnConsumerFusion(op)) {
       return WalkResult::interrupt();
     }
     return WalkResult::advance();
@@ -214,6 +217,8 @@ void TileAndDistributeToWorkgroupsUsingForallOpPass::runOnOperation() {
   auto funcOp = getOperation();
   auto *context = &getContext();
   SmallVector<Operation *> computeOps = getComputeOps(funcOp);
+  Operation *rootTiledOp = nullptr;
+  bool needsVerification = false;
 
   IRRewriter rewriter(context);
   FailureOr<TilingInfo> tilingInfo =
@@ -317,25 +322,21 @@ void TileAndDistributeToWorkgroupsUsingForallOpPass::runOnOperation() {
       });
     }
     std::swap(tileAndFuseResult->loops, tilingLoops);
-    Operation *rootTiledOp = tileAndFuseResult->tiledAndFusedOps.front();
+    rootTiledOp = tileAndFuseResult->tiledAndFusedOps.front();
     FailureOr<std::queue<Operation *>> newFusionOpportunities =
         fuseConsumersIntoForall(rewriter, rootTiledOp, tilingLoops,
                                 [&tiledAndFusedOps](Operation *op) {
                                   return tiledAndFusedOps.contains(op);
                                 });
-    if (failed(newFusionOpportunities)) {
-      // Continue the work if the failure is allowed.
-      if (!verifyComputeOpsAfterDistribution(funcOp)) {
-        rootTiledOp->emitOpError("failed to fuse consumers");
-        return signalPassFailure();
-      }
-    } else {
+    if (succeeded(newFusionOpportunities)) {
       // Because we restrict to at most a single tilable consumer for yielding
       // a replacement, no new fusion opportunities will yield a replacement,
       // meaning there is no need to run consumer fusion again afterwards.
       // TODO: run producer and consumer fusion in one worklist.
       fuseProducersOfSlices(rewriter, *newFusionOpportunities,
                             tileAndFuseOptions, tilingLoops);
+    } else {
+      needsVerification = true;
     }
   }
   if (!tilingLoops.empty()) {
@@ -376,6 +377,15 @@ void TileAndDistributeToWorkgroupsUsingForallOpPass::runOnOperation() {
       funcOp.emitOpError("tiling canonicalization failed");
       return signalPassFailure();
     }
+  }
+
+  // If we need to verify the compute ops as a result of consumer fusion
+  // failing, do that now that we've performed cleanup and eliminated any
+  // unused ops that may otherwise cause verification to fail.
+  if (needsVerification && rootTiledOp &&
+      !verifyComputeOpsAfterDistribution(funcOp)) {
+    rootTiledOp->emitOpError("failed to fuse consumers");
+    return signalPassFailure();
   }
 
   return;
