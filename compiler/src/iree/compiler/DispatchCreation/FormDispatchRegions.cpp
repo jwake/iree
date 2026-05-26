@@ -20,10 +20,12 @@
 #include "llvm/ADT/TypeSwitch.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Debug.h"
+#include "llvm/Support/LogicalResult.h"
 #include "mlir/Analysis/TopologicalSortUtils.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Linalg/IR/LinalgInterfaces.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
 #include "mlir/Dialect/Linalg/Utils/Utils.h"
 #include "mlir/Dialect/MemRef/Transforms/Transforms.h"
@@ -45,6 +47,8 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #define DEBUG_TYPE "iree-dispatch-creation-form-dispatch-regions"
+#define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
+#define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
 
 namespace mlir::iree_compiler::DispatchCreation {
 
@@ -140,10 +144,34 @@ public:
     return true;
   }
 
+  bool isFusable(FusionGroup &other) const {
+    return loopMaps.lookup(rootOp) == other.loopMaps.lookup(other.rootOp);
+  }
+
   bool contains(Operation *op) const { return loopMaps.contains(op); }
 
   // Insert `op` into the fusion group.
   void insert(Operation *op);
+
+  // Fuse another FusionGroup into this one
+  llvm::LogicalResult insert(FusionGroup &group);
+
+  friend raw_ostream &operator<<(raw_ostream &os, const FusionGroup &group) {
+    os << "FusionGroup(loopMaps=[";
+    for (auto [k, v] : group.loopMaps) {
+      os << "\n  op=" << *k << " map=" << v;
+    }
+
+    os << "] rootOp=" << *(group.getRoot()) << " fusedOps=[";
+    for (Operation *fusedOp : group.getFusedOperations()) {
+      if (fusedOp == group.getRoot()) {
+        continue;
+      }
+      os << "\n  " << *fusedOp;
+    }
+    os << "\n])";
+    return os;
+  }
 
 private:
   Operation *rootOp;
@@ -171,6 +199,16 @@ void FusionGroup::insert(Operation *op) {
     map = inverseAndBroadcastProjectedPermutation(map);
     loopMaps.insert({op, map});
   }
+}
+
+llvm::LogicalResult FusionGroup::insert(FusionGroup &group) {
+  if (!isFusable(group)) {
+    return failure();
+  }
+  for (auto [op, map] : group.loopMaps) {
+    loopMaps.insert({op, map});
+  }
+  return success();
 }
 
 FailureOr<AffineMap>
@@ -639,6 +677,7 @@ fuseRootsWithConsumers(MLIRContext *context, ArrayRef<Operation *> roots,
     SmallVector<Operation *> workList;
     FusionGroup &fusionGroup = tracker.getFusionGroup(root);
     workList.push_back(root);
+    LDBG("fuseRootsWithConsumers: processing root op " << *root);
     while (!workList.empty()) {
       Operation *currRoot = workList.pop_back_val();
 
@@ -664,10 +703,13 @@ fuseRootsWithConsumers(MLIRContext *context, ArrayRef<Operation *> roots,
       for (OpOperand *fusableUse : fusableUses) {
         Operation *consumerOp = fusableUse->getOwner();
         if (tracker.isRootOp(consumerOp) || tracker.isFusedOp(consumerOp)) {
+          LDBG("skipping - owner op is already a root or fused op: "
+               << *consumerOp);
           continue;
         }
 
         if (isFusableWithConsumer(*fusableUse, tracker, options)) {
+          LDBG("fusing " << *consumerOp);
           tracker.appendToFusionGroup(consumerOp, fusionGroup);
           workList.push_back(consumerOp);
         } else {
@@ -685,25 +727,47 @@ static bool isFusableWithProducer(OpOperand &operand,
                                   bool fuseWithTruncate) {
   Operation *producer = operand.get().getDefiningOp();
   Operation *consumer = operand.getOwner();
-
+  LDBG("checking fusion for " << producer->getName() << " and "
+                              << consumer->getName());
   if (!fuseWithTruncate && IREE::LinalgExt::isBitTruncateOp(producer)) {
+    LDBG("cannot fuse - is a bit truncate");
     return false;
   }
 
   if (auto padOp = dyn_cast<tensor::PadOp>(consumer)) {
     if (options.fusePadWithProducers) {
+      if (!isa<linalg::LinalgOp>(producer))
+        LDBG("cannot fuse - producer is not a linalg op");
       return isa<linalg::LinalgOp>(producer);
     }
+
+    LDBG("cannot fuse - fuse-pad-with-producers is disabled");
     return false;
   }
 
   auto linalgConsumer = dyn_cast<linalg::LinalgOp>(consumer);
+  bool is_pad = isa<tensor::PadOp>(producer);
+  bool is_convolution =
+      linalgConsumer && linalg::isaConvolutionOpInterface(linalgConsumer, true);
+  bool is_contraction =
+      linalgConsumer && linalg::isaContractionOpInterface(linalgConsumer);
+  LDBG("consumer " << (linalgConsumer ? "is" : "is not")
+                   << " a linalg op, producer " << (is_pad ? "is" : "is not")
+                   << " a tensor pad, consumer "
+                   << (is_convolution ? "is" : "is not") << " a convolution, "
+                   << (is_contraction ? "is" : "is not") << " a contraction");
   if (options.fusePadWithConsumers && isa<tensor::PadOp>(producer) &&
-      linalgConsumer && linalg::isaConvolutionOpInterface(linalgConsumer)) {
+      (is_convolution || is_contraction)) {
     return true;
   }
 
+  if ((is_convolution || is_contraction) &&
+      (mlir::isa<tensor::CollapseShapeOp>(producer) ||
+       mlir::isa<tensor::ExpandShapeOp>(producer)))
+    return true;
+
   if (auto attentionOp = dyn_cast<IREE::LinalgExt::AttentionOp>(consumer)) {
+    LDBG("cannot fuse an attention op");
     // Disable all other producer fusion. TODO: Enable some producer fusions.
     return false;
   }
@@ -716,6 +780,7 @@ static bool isFusableWithProducer(OpOperand &operand,
             // TODO(#12746): fusion of pack with dynamic inner tile size
             // causes an error in backend. Disable for now.
             if (!packOp.getInnerTiles().empty()) {
+              LDBG("cannot fuse pack op with dynamic inner tile sizes");
               return false;
             }
           }
@@ -723,24 +788,34 @@ static bool isFusableWithProducer(OpOperand &operand,
               llvm::cast<OpResult>(operand.get()));
           // Make sure the producer op has an identity result indexing map. As
           // CPU backend currently can't handle transpose between fused ops.
+          if (!producerIndexingMap.isIdentity()) {
+            LDBG("cannot fuse - producer indexing map is not identity: "
+                 << producerIndexingMap);
+          }
           return producerIndexingMap.isIdentity();
         })
-        .Default([](Operation *) { return false; });
+        .Default([](Operation *op) {
+          LDBG("cannot fuse with " << op->getName());
+          return false;
+        });
   }
 
   if (!isa<IREE::LinalgExt::LinalgFusionOpInterface>(consumer) ||
       !isa<IREE::LinalgExt::LinalgFusionOpInterface>(producer)) {
+    LDBG("cannot fuse - either producer or consumer is not a fusion op");
     return false;
   }
 
   if (!options.aggressiveFusion) {
     auto consumerFusionOp = dyn_cast<DestinationStyleOpInterface>(consumer);
     if (consumerFusionOp && !consumerFusionOp.isDpsInit(&operand)) {
+      LDBG("cannot fuse - consumer is not all parallel or operand is not init");
       return false;
     }
   }
 
   if (!tracker.getFusionGroup(consumer).isFusable(producer)) {
+    LDBG("cannot fuse - fusion groups are not compatible");
     return false;
   }
   return true;
@@ -758,26 +833,40 @@ fuseRootsWithProducers(MLIRContext *context, Operation *root,
   worklist.push_back(root);
   IREE::Flow::ClonableIntoDispatchOptions clonableOptions;
   clonableOptions.aggressive = options.aggressiveFusion;
+  LDBG("fuseRootsWithProducers: processing root op " << *root);
   while (!worklist.empty()) {
     Operation *candidate = worklist.pop_back_val();
+    LDBG("processing candidate producer " << *candidate);
     for (OpOperand &operand : candidate->getOpOperands()) {
       Operation *producer = operand.get().getDefiningOp();
       if (!producer)
         continue;
-      if (IREE::Flow::isClonableIntoDispatchOp(producer, clonableOptions) ||
-          tracker.isFusedOp(producer) || tracker.isRootOp(producer)) {
+      LDBG("\t\texamining " << *producer);
+      if (IREE::Flow::isClonableIntoDispatchOp(producer, clonableOptions)) {
+        LDBG("skipping - operation is cloneable into the producer dispatch");
+        continue;
+      }
+      if (tracker.isFusedOp(producer)) {
+        LDBG("skipping - producer is already fused");
+        continue;
+      }
+      if (tracker.isRootOp(producer)) {
+        LDBG("skipping - producer is a root op");
         continue;
       }
 
       if (!isFusableWithProducer(operand, tracker, options, fuseWithTruncate)) {
+        LDBG("skipping - cannot fuse with " << *producer);
         continue;
       }
 
       SmallVector<OpOperand *> fusableUses =
           getFusableUses(context, producer, dominanceInfo,
                          /*aggressiveFusion=*/options.aggressiveFusion);
-      if (fusableUses.empty() || fusableUses.front()->getOwner() != candidate)
+      if (fusableUses.empty() || fusableUses.front()->getOwner() != candidate) {
+        LDBG("skipping - no fusable uses of " << *producer);
         continue;
+      }
 
       tracker.appendToFusionGroup(producer, fusionGroup);
       worklist.push_back(producer);
@@ -815,9 +904,11 @@ decideFusableLinalgOps(Region &region, DominanceInfo const &dominanceInfo,
       if (tracker.isFusedOp(&op) || !isRootLikeOp(&op))
         continue;
       FusionGroup &newGroup = tracker.createFusionGroup(context, &op);
+      LDBG("created fusion group " << newGroup);
       fuseRootsWithProducers(context, &op, newGroup, dominanceInfo, options,
                              tracker,
                              /*fuseWithTruncate=*/false);
+      LDBG("after producer fusion: " << newGroup);
       roots.push_back(&op);
     }
     roots = llvm::to_vector(llvm::reverse(roots));
@@ -902,6 +993,7 @@ createFusionGroups(TensorDimTrackingRewriter &rewriter,
   OpBuilder::InsertionGuard g(rewriter);
   SmallVector<IREE::Flow::DispatchRegionOp> regionOps;
   for (const auto &fusionGroup : tracker.getFusionGroups()) {
+    LDBG("Processing fusion group " << *fusionGroup);
     Operation *root = fusionGroup->getRoot();
     // Sort producers and consumers topologically. All fused ops must be in the
     // same block as the root.
@@ -1012,7 +1104,12 @@ void FormDispatchRegionsPass::runOnOperation() {
   DominanceInfo &dominanceInfo = getAnalysis<DominanceInfo>();
   TensorDimTrackingRewriter rewriter(funcOp);
   FormDispatchRegionsPassOptions options{aggressiveFusion, fusePadWithConsumers,
-                                         fusePadWithProducers};
+                                         fusePadWithProducers,
+                                         fusePadWithMultiUseConsumers};
+  LDBG("about to form dispatch regions with aggressive="
+       << aggressiveFusion
+       << ", fuse-pad-with-consumers=" << fusePadWithConsumers
+       << ", fuse-pad-with-producers=" << fusePadWithProducers);
   if (failed(createFusionGroups(rewriter, funcOp, dominanceInfo, options))) {
     funcOp->emitOpError("failed to create fusion groups");
     return signalPassFailure();

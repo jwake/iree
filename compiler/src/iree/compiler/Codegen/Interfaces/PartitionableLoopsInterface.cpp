@@ -304,6 +304,7 @@ void registerPartitionableLoopsInterfaceModels(DialectRegistry &registry) {
   registry.addExtension(+[](MLIRContext *ctx, tensor::TensorDialect *dialect) {
     tensor::PadOp::attachInterface<
         OuterParallelAsPartitionableLoops<tensor::PadOp>>(*ctx);
+    tensor::EmptyOp::attachInterface<OuterParallelAsPartitionableLoops<tensor::EmptyOp>>(*ctx);
   });
   registry.addExtension(+[](MLIRContext *ctx,
                             IREE::Codegen::IREECodegenDialect *dialect) {

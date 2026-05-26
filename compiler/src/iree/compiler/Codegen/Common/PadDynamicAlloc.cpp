@@ -6,13 +6,20 @@
 
 #include "iree/compiler/Codegen/Common/Passes.h"
 #include "iree/compiler/Codegen/Utils/Utils.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/Support/DebugLog.h"
 #include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
 #include "mlir/Analysis/DataFlow/IntegerRangeAnalysis.h"
 #include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/ValueBoundsOpInterface.h"
+#include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+
+#define DEBUG_TYPE "iree-codegen-pad-dynamic-alloc"
 
 namespace mlir::iree_compiler {
 
@@ -27,17 +34,25 @@ static Value skipAffineMaxZero(Value dim) {
   auto affineMax = dim.getDefiningOp<affine::AffineMaxOp>();
   if (!affineMax)
     return dim;
+  Value candidate;
   for (AffineExpr expr : affineMax.getMap().getResults()) {
     if (auto cst = dyn_cast<AffineConstantExpr>(expr)) {
       if (cst.getValue() == 0)
         continue;
     } else if (auto symExpr = dyn_cast<AffineSymbolExpr>(expr)) {
-      if (symExpr.getPosition() == 0)
+      if (symExpr.getPosition() == 0) {
+        candidate = *affineMax.getSymbolOperands().begin();
         continue;
+      }
+    } else if (auto dimExpr = dyn_cast<AffineDimExpr>(expr)) {
+      if (dimExpr.getPosition() == 0) {
+        candidate = *affineMax.getDimOperands().begin();
+        continue;
+      }
     }
     return dim;
   }
-  return *affineMax.getSymbolOperands().begin();
+  return candidate;
 }
 
 static FailureOr<int64_t> getUpperBound(Value dim,
@@ -101,9 +116,102 @@ static LogicalResult padAlloc(MLIRContext *context, AllocLikeOp allocOp,
   Value subview = memref::SubViewOp::create(rewriter, loc, paddedAlloc, offsets,
                                             sizes, strides);
   replaceMemrefUsesAndPropagateType(rewriter, loc, allocOp, subview);
+  if (!allocOp->getUses().empty()) {
+    return allocOp.emitOpError(
+        "failed to replace all uses of the original allocation");
+  }
   rewriter.eraseOp(allocOp);
   return success();
 }
+
+// The PadDynamicAlloc pass is unable to handle dynamic allocs inside scf.if ops
+// when both branches allocate memrefs of the same shape and the resultant memref is
+// returned from the scf.if. This pattern hoists such common allocs before the if op
+// to enable the pass to succeed.
+template <typename AllocLikeOp>
+struct HoistCommonAllocPattern : public OpRewritePattern<scf::IfOp> {
+  using OpRewritePattern<scf::IfOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(scf::IfOp ifOp,
+                                PatternRewriter &rewriter) const override {
+    if (ifOp.getNumResults() != 1)
+      return failure();
+
+    if (!mlir::isa<MemRefType>(ifOp.getResult(0).getType()))
+      return failure();
+
+    if (!ifOp.getThenRegion().front().mightHaveTerminator())
+      return failure();
+
+    auto thenTerminator = ifOp.getThenRegion().front().getTerminator();
+    if (!thenTerminator || thenTerminator->getNumOperands() != 1)
+      return failure();
+
+    // Look for a matching alloc op in both branches
+    AllocLikeOp thenAllocOp =
+        thenTerminator->getOperand(0).getDefiningOp<AllocLikeOp>();
+
+    if (!thenAllocOp)
+      return failure();
+
+    if (ifOp->getNumRegions() > 1) {
+      if (!ifOp.getElseRegion().front().mightHaveTerminator() || !ifOp.getElseRegion().front().getTerminator())
+        return failure();
+
+      auto elseTerminator = ifOp.getElseRegion().front().getTerminator();
+      if (!elseTerminator || elseTerminator->getNumOperands() != 1)
+        return failure();
+
+      AllocLikeOp elseAllocOp =
+          elseTerminator->getOperand(0).getDefiningOp<AllocLikeOp>();
+
+      if (!elseAllocOp)
+        return failure();
+
+      if (thenAllocOp.getType() != elseAllocOp.getType())
+        return failure();
+
+      if (thenAllocOp.getNumOperands() != elseAllocOp.getNumOperands())
+        return failure();
+
+      for (auto [a, b] : llvm::zip_equal(thenAllocOp.getOperands(),
+                                         elseAllocOp.getOperands())) {
+        if (a != b)
+          return failure();
+      }
+
+      // Hoist the alloc before the if, then rewrite the if bodies to operate
+      // upon the memref from the alloc, and remove the yielded memref
+
+      IRRewriter::InsertionGuard guard(rewriter);
+      rewriter.setInsertionPointToEnd(&ifOp.getThenRegion().front());
+      rewriter.replaceOpWithNewOp<scf::YieldOp>(thenTerminator);
+      rewriter.setInsertionPointToEnd(&ifOp.getElseRegion().front());
+      rewriter.replaceOpWithNewOp<scf::YieldOp>(elseTerminator);
+      rewriter.setInsertionPointToStart(ifOp->getBlock());
+      rewriter.setInsertionPointAfter(ifOp);
+      AllocLikeOp hoistedAlloc =
+          rewriter.create<AllocLikeOp>(ifOp.getLoc(), thenAllocOp.getType(),
+                                       thenAllocOp.getOperands());
+      rewriter.replaceAllOpUsesWith(thenAllocOp, hoistedAlloc.getResult());
+      rewriter.replaceAllOpUsesWith(elseAllocOp, hoistedAlloc.getResult());
+      rewriter.eraseOp(thenAllocOp);
+      rewriter.eraseOp(elseAllocOp);
+      rewriter.replaceAllOpUsesWith(ifOp, hoistedAlloc.getResult());
+      auto newIfOp = rewriter.create<scf::IfOp>(
+          ifOp.getLoc(), ifOp.getCondition());
+      IRMapping mapper;
+      rewriter.cloneRegionBefore(ifOp.getThenRegion(), newIfOp.getThenRegion(), newIfOp.getThenRegion().end());
+      newIfOp.getThenRegion().front().erase();
+      rewriter.cloneRegionBefore(ifOp.getElseRegion(), newIfOp.getElseRegion(), newIfOp.getElseRegion().end());
+      rewriter.eraseOp(ifOp);
+
+      newIfOp->dump();
+      return success();
+    }
+    return failure();
+  }
+};
 
 namespace {
 
@@ -112,6 +220,15 @@ struct PadDynamicAllocPass final
   void runOnOperation() override {
     mlir::FunctionOpInterface funcOp = getOperation();
     MLIRContext *context = &getContext();
+
+    RewritePatternSet patterns(context);
+    patterns.add<HoistCommonAllocPattern<memref::AllocOp>,
+                 HoistCommonAllocPattern<memref::AllocaOp>>(context);
+
+    if (failed(applyPatternsGreedily(funcOp, std::move(patterns)))) {
+      funcOp.emitOpError("failed to hoist common alloc patterns");
+      return signalPassFailure();
+    }
 
     DataFlowSolver solver;
     solver.load<dataflow::DeadCodeAnalysis>();

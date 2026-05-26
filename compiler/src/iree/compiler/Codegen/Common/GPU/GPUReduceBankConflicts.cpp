@@ -159,6 +159,7 @@ struct GPUReduceBankConflictsPass final
   using GPUReduceBankConflictsPassBase::GPUReduceBankConflictsPassBase;
 
   void runOnOperation() override {
+      return;
     FunctionOpInterface funcOp = getOperation();
 
     IREE::GPU::TargetAttr target = getGPUTargetAttr(funcOp);

@@ -4,8 +4,11 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include "iree-dialects/Dialect/LinalgTransform/Passes.h"
 #include "iree/compiler/Codegen/Common/PassUtils.h"
+#include "iree/compiler/Codegen/Common/Passes.h"
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenAttrs.h"
+#include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenEnums.h"
 #include "iree/compiler/Codegen/Dialect/GPU/IR/IREEGPUDialect.h"
 #include "iree/compiler/Codegen/Dialect/GPU/TargetUtils/ConfigUtils.h"
 #include "iree/compiler/Codegen/Dialect/VectorExt/IR/VectorExtDialect.h"
@@ -67,6 +70,11 @@ public:
 };
 } // namespace
 
+llvm::cl::opt<bool> clGPUUseTransformDialect(
+    "iree-codegen-llvmgpu-use-transform-for-target-lowering",
+    llvm::cl::desc("force use of the transform dialect lowering pipeline"),
+    llvm::cl::init(false));
+
 void LLVMGPULowerExecutableTargetPass::runOnOperation() {
   FunctionOpInterface funcOp = getOperation();
   IREE::Codegen::TranslationInfoAttr translationInfo =
@@ -85,8 +93,17 @@ void LLVMGPULowerExecutableTargetPass::runOnOperation() {
 
   IREE::GPU::GPUPipelineOptions pipelineOptions =
       IREE::GPU::getPipelineOptions(funcOp, translationInfo);
+  SymbolRefAttr codegenSpec = translationInfo.getCodegenSpec();
+  StringRef entryPoint = codegenSpec ? codegenSpec.getLeafReference()
+                                     : StringRef("__kernel_config");
 
-  switch (translationInfo.getDispatchLoweringPassPipeline()) {
+  auto selectedPipeline = translationInfo.getDispatchLoweringPassPipeline();
+  // if (clGPUUseTransformDialect) {
+  //   selectedPipeline =
+  //       IREE::Codegen::DispatchLoweringPassPipeline::TransformDialectCodegen;
+  //   LLVM_DEBUG(llvm::dbgs() << "forcing use of the transform dialect lowering pipeline" << "\n");
+  // }
+  switch (selectedPipeline) {
   case IREE::Codegen::DispatchLoweringPassPipeline::LLVMGPUDefault:
     addGPUDefaultPassPipeline(pipeline, pipelineOptions);
     break;
@@ -114,6 +131,11 @@ void LLVMGPULowerExecutableTargetPass::runOnOperation() {
   // no pipeline specified, nothing to do.
   case IREE::Codegen::DispatchLoweringPassPipeline::None:
     return;
+  case IREE::Codegen::DispatchLoweringPassPipeline::TransformDialectCodegen:
+    pipeline.addPass(
+        iree_compiler::createTransformDialectInterpreterPass(entryPoint));
+    pipeline.addPass(createDropSchedulePass());
+    break;
   default:
     funcOp.emitOpError("unsupported pipeline on GPU target.");
     return signalPassFailure();

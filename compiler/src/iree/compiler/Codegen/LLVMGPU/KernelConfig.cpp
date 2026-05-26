@@ -2885,6 +2885,12 @@ static LogicalResult setRootConfig(IREE::GPU::TargetAttr target,
     LDBG() << "Tile and fuse data tiled MMA inner_tiled config";
     return success();
   }
+  // if (clGPUUseTransformLowering) {
+  //     if (succeeded(IREE::GPU::setTransformDialectLoweringConfig(target, entryPointFn, computeOp))) {
+  //         LDBG() << "Transform dialect config";
+  //         return success();
+  //     }
+  // }
   if (clGPUUseTileAndFuseMatmul) {
     if (succeeded(IREE::GPU::setMatmulLoweringConfig(
             target, entryPointFn, computeOp, clUseDirectLoad))) {

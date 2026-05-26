@@ -173,6 +173,7 @@ struct ConvertSharedMemAllocOp : public OpRewritePattern<memref::AllocOp> {
         alignement = options.getIndexBitwidth() / 8;
       } else
         alignement = elType.getIntOrFloatBitWidth() / 8;
+    alignement = 128;
     }
     // In CUDA workgroup memory is represented by a global variable.
     MemRefType allocType = allocOp.getType();

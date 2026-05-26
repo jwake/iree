@@ -7,6 +7,7 @@
 #include "iree/compiler/Codegen/Dialect/GPU/IR/IREEGPUOps.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Utils/StructuredOpsUtils.h"
@@ -246,6 +247,129 @@ LogicalResult CoalescedGatherDMAOp::verify() {
     if (!isa<MemRefType>(getIndices().getType()) ||
         !isa<MemRefType>(getSource().getType())) {
       return emitOpError("all operands must be memrefs when init is a memref");
+    }
+  }
+
+  return success();
+}
+
+//===----------------------------------------------------------------------===//
+//
+// DUG Experimental Operations
+//
+//===----------------------------------------------------------------------===//
+
+//===----------------------------------------------------------------------===//
+// LoadTileOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult LoadTileOp::verify() {
+  bool sourceTensor = isa<RankedTensorType>(getSource().getType());
+  bool sourceMemRef = isa<MemRefType>(getSource().getType());
+  if (!sourceTensor && !sourceMemRef) {
+    return emitOpError("source must be either a tensor or a memref");
+  }
+
+  if (sourceMemRef) {
+    auto attr = mlir::cast<MemRefType>(getSource().getType()).getMemorySpace();
+    if (auto intAttr = mlir::dyn_cast<mlir::IntegerAttr>(attr)) {
+      int64_t addressSpace = intAttr.getInt();
+      if (addressSpace != 0 /* global */) {
+        return emitOpError("source memref must be in global memory space");
+      }
+    } else if (auto addressSpaceAttr =
+                   mlir::dyn_cast<mlir::gpu::AddressSpaceAttr>(attr)) {
+      gpu::AddressSpace addressSpace = addressSpaceAttr.getValue();
+      if (addressSpace != gpu::AddressSpace::Global) {
+        return emitOpError("source memref must be in workgroup memory space");
+      }
+    } else {
+      return emitOpError("unable to determine memory space of source memref - "
+                         "must be workgroup");
+    }
+  }
+
+  bool resultTensor = isa<RankedTensorType>(getResult().getType());
+  bool resultMemRef = isa<MemRefType>(getResult().getType());
+  if (!resultTensor && !resultMemRef) {
+    return emitOpError("result must be either a tensor or a memref");
+  }
+
+  if (resultMemRef) {
+    auto attr = mlir::cast<MemRefType>(getResult().getType()).getMemorySpace();
+    if (auto intAttr = mlir::dyn_cast<mlir::IntegerAttr>(attr)) {
+      int64_t addressSpace = intAttr.getInt();
+      if (addressSpace != 1 /* workgroup */) {
+        return emitOpError("result memref must be in workgroup memory space");
+      }
+    } else if (auto addressSpaceAttr =
+                   mlir::dyn_cast<mlir::gpu::AddressSpaceAttr>(attr)) {
+      gpu::AddressSpace addressSpace = addressSpaceAttr.getValue();
+      if (addressSpace != gpu::AddressSpace::Workgroup) {
+        return emitOpError("result memref must be in workgroup memory space");
+      }
+    } else {
+      return emitOpError("unable to determine memory space of result memref - "
+                         "must be workgroup");
+    }
+  }
+
+  return success();
+}
+
+
+//===----------------------------------------------------------------------===//
+// StoreTileOp
+//===----------------------------------------------------------------------===//
+
+LogicalResult StoreTileOp::verify() {
+  bool sourceTensor = isa<RankedTensorType>(getSource().getType());
+  bool sourceMemRef = isa<MemRefType>(getSource().getType());
+  if (!sourceTensor && !sourceMemRef) {
+    return emitOpError("source must be either a tensor or a memref");
+  }
+
+  if (sourceMemRef) {
+    auto attr = mlir::cast<MemRefType>(getSource().getType()).getMemorySpace();
+    if (auto intAttr = mlir::dyn_cast<mlir::IntegerAttr>(attr)) {
+      int64_t addressSpace = intAttr.getInt();
+      if (addressSpace != 0 /* global */) {
+        return emitOpError("source memref must be in global memory space");
+      }
+    } else if (auto addressSpaceAttr =
+                   mlir::dyn_cast<mlir::gpu::AddressSpaceAttr>(attr)) {
+      gpu::AddressSpace addressSpace = addressSpaceAttr.getValue();
+      if (addressSpace != gpu::AddressSpace::Global) {
+        return emitOpError("source memref must be in workgroup memory space");
+      }
+    } else {
+      return emitOpError("unable to determine memory space of source memref - "
+                         "must be workgroup");
+    }
+  }
+
+  bool destinationTensor = isa<RankedTensorType>(getDestination().getType());
+  bool destinationMemRef = isa<MemRefType>(getDestination().getType());
+  if (!destinationTensor && !destinationMemRef) {
+    return emitOpError("destination must be either a tensor or a memref");
+  }
+
+  if (destinationMemRef) {
+    auto attr = mlir::cast<MemRefType>(getDestination().getType()).getMemorySpace();
+    if (auto intAttr = mlir::dyn_cast<mlir::IntegerAttr>(attr)) {
+      int64_t addressSpace = intAttr.getInt();
+      if (addressSpace != 0 /* global */) {
+        return emitOpError("destination memref must be in global memory space");
+      }
+    } else if (auto addressSpaceAttr =
+                   mlir::dyn_cast<mlir::gpu::AddressSpaceAttr>(attr)) {
+      gpu::AddressSpace addressSpace = addressSpaceAttr.getValue();
+      if (addressSpace != gpu::AddressSpace::Global) {
+        return emitOpError("destination memref must be in global memory space");
+      }
+    } else {
+      return emitOpError("unable to determine memory space of destination memref - "
+                         "must be global");
     }
   }
 

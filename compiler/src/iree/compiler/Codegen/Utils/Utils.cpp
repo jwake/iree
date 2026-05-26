@@ -1506,6 +1506,7 @@ void replaceMemrefUsesAndPropagateType(RewriterBase &rewriter, Location loc,
     auto [original, replacement] = worklist.pop_back_val();
     LDBG() << "//===------------------------------------------===//";
     LDBG() << "Replacing : " << original;
+    LDBG() << "     with : " << replacementValue;
 
     llvm::SmallDenseSet<OpOperand *> preservedUses;
     if (original.getType() != replacement.getType()) {

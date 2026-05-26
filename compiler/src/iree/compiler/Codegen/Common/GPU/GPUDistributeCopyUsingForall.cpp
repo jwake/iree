@@ -29,7 +29,7 @@ namespace {
 //====---------------------------------------------------------------------===//
 
 // For optimal performance we always want to copy 128 bits
-static constexpr int kPreferredCopyNumBits = 128;
+static constexpr int kPreferredCopyNumBits = 32;
 
 // Moves the copy into a single threaded forall.
 static void distributeCopyToSingleThread(RewriterBase &rewriter,
@@ -124,6 +124,9 @@ static SmallVector<OpFoldResult> getCopyTileSizes(Builder &b,
   int64_t elementBitWidth = llvm::cast<MemRefType>(copy.getTarget().getType())
                                 .getElementTypeBitWidth();
   tileSizes.push_back(b.getIndexAttr(kPreferredCopyNumBits / elementBitWidth));
+  LLVM_DEBUG(llvm::dbgs() << "Copy tile sizes: ";
+  llvm::interleaveComma(tileSizes, llvm::dbgs());
+  llvm::dbgs() << "\n";);
   return tileSizes;
 }
 

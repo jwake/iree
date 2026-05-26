@@ -128,6 +128,11 @@ def LLVMGPUVectorToGPUPass :
   let summary = "Pass to convert vector to gpu.";
 }
 
+def LLVMGPUFixReductionsInSharedMemoryPass : InterfacePass<"iree-llvmgpu-fix-reductions-in-shared-memory",
+                                                    "mlir::FunctionOpInterface"> {
+  let summary = "Pass to fix reduction operations in shared memory to use registers where possible.";
+}
+
 //------------------------------------------------------------------------------
 // Test Passes
 //------------------------------------------------------------------------------

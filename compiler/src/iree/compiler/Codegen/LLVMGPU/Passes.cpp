@@ -51,6 +51,8 @@
 #include "mlir/Transforms/Passes.h"
 
 #define DEBUG_TYPE "iree-llvm-gpu-lowering-pass-pipeline"
+#define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
+#define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
 
 namespace mlir::iree_compiler {
 
@@ -337,6 +339,7 @@ static FailureOr<Value> gpuRequireMemSpaceAllocationFn(OpBuilder &builder,
   if (memorySpace &&
       !llvm::isa<gpu::AddressSpaceAttr, amdgpu::AddressSpaceAttr>(
           memorySpace)) {
+    LDBG("memory space attribute " << memorySpace << " is neither a gpu::AddressSpaceAttr nor an amdgpu::AddressSpaceAttr!");
     return failure();
   }
 
@@ -541,6 +544,10 @@ void addGPUTileAndFusePassPipeline(OpPassManager &funcPassManager,
   funcPassManager.addPass(createIREELoopInvariantCodeMotionPass());
   funcPassManager.addPass(IREE::GPU::createCombineBarrierRegionsPass());
 
+
+  funcPassManager.addPass(createGPUCreateFastSlowPathPass());
+  funcPassManager.addPass(createCSEPass());
+
   // Step 6. Lower special ops and vectorize.
   funcPassManager.addPass(
       IREE::LinalgExt::createVectorizeIREELinalgExtOpsPass());
@@ -556,6 +563,7 @@ void addGPUTileAndFusePassPipeline(OpPassManager &funcPassManager,
 
   // Step 8. Resolve remaining parallel loops.
   funcPassManager.addPass(IREE::LinalgExt::createDecomposeMapScatterPass());
+
   funcPassManager.addPass(createGPUDistributeCopyUsingForallPass());
   funcPassManager.addPass(iree_compiler::createNormalizeLoopBoundsPass(
       NormalizeLoopBoundsPassOptions{/*normalizeFor=*/false,
@@ -564,6 +572,7 @@ void addGPUTileAndFusePassPipeline(OpPassManager &funcPassManager,
   funcPassManager.addPass(createGPUDistributeForallPass());
 
   // Vectorize copies that came out of bufferization.
+
   funcPassManager.addPass(createVectorizeMemrefCopyPass());
 
   // Step 8. Unroll operations to native intrinsic widths.
@@ -589,6 +598,7 @@ void addGPUTileAndFusePassPipeline(OpPassManager &funcPassManager,
   }
 
   funcPassManager.addPass(memref::createFoldMemRefAliasOpsPass());
+  funcPassManager.addPass(createGPULowerCopyToNVGPUPass());
   funcPassManager.addPass(createCanonicalizerPass());
   funcPassManager.addPass(createCSEPass());
   {
@@ -667,6 +677,7 @@ void addGPUTransposePassPipeline(OpPassManager &funcPassManager,
   // distribute foreach threads
   funcPassManager.addPass(createGPUDistributePass());
 
+  funcPassManager.addPass(createGPULowerCopyToNVGPUPass());
   funcPassManager.addPass(createMemrefCopyToLinalgPass());
   funcPassManager.addPass(createGPUDistributeSharedMemoryCopyPass());
   funcPassManager.addPass(createCanonicalizerPass());
@@ -804,6 +815,8 @@ void addGPUVectorDistributePassPipeline(OpPassManager &funcPassManager,
     funcPassManager.addPass(createCSEPass());
   }
 
+  funcPassManager.addPass(createGPUCreateFastSlowPathPass());
+  funcPassManager.addPass(createCSEPass());
   funcPassManager.addPass(IREE::LinalgExt::createDecomposeAttentionPass());
   funcPassManager.addPass(createConfigTrackingCanonicalizerPass());
   funcPassManager.addPass(createCSEPass());
@@ -925,6 +938,7 @@ void addGPUBaseLoweringPassPipeline(OpPassManager &funcPassManager) {
   funcPassManager.addPass(createCSEPass());
 
   funcPassManager.addPass(IREE::LinalgExt::createLinalgExtToLoopsPass());
+  funcPassManager.addPass(createGPULowerCopyToNVGPUPass());
   funcPassManager.addPass(createMemrefCopyToLinalgPass());
   funcPassManager.addPass(createConvertLinalgToLoopsPass());
   funcPassManager.addPass(createPropagateDispatchSizeBoundsPass());
@@ -997,8 +1011,10 @@ static void addLowerToLLVMGPUPasses(OpPassManager &modulePassManager,
       .addPass(IREE::LinalgExt::createLinalgExtToLoopsPass)
 
       // Linalg -> SCF
+      .addPass(createGPULowerCopyToNVGPUPass)
       .addPass(createMemrefCopyToLinalgPass)
       .addPass(createConvertLinalgToLoopsPass)
+      .addPass(createLLVMGPUFixReductionsInSharedMemoryPass)
       .addPass(createCanonicalizerPass)
       .addPass(createCSEPass)
 
@@ -1007,7 +1023,7 @@ static void addLowerToLLVMGPUPasses(OpPassManager &modulePassManager,
       .addPass(createPadDynamicAllocPass)
       // Hoist any newly static allocations from PadDynamicAlloc.
       .addPass(createHoistStaticallyBoundAllocationsPass)
-
+      // .addPass(createGPUReduceBankConflictsPass)
       .addPass(createCanonicalizerPass)
       .addPass(createCSEPass);
 

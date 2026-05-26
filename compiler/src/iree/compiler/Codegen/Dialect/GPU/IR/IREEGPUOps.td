@@ -24,10 +24,10 @@ def AnyRankedTensorOrMemRef : AnyTypeOf<[AnyRankedTensor, AnyMemRef]>;
 // BarrierRegionOp
 //===----------------------------------------------------------------------===//
 
-def IREEGPU_BarrierRegionOp : Op<IREEGPU_Dialect, "barrier_region", [
-    Pure,
-    SingleBlockImplicitTerminator<"mlir::iree_compiler::IREE::GPU::YieldOp">
-    ]> {
+def IREEGPU_BarrierRegionOp
+    : Op<IREEGPU_Dialect, "barrier_region",
+         [Pure, SingleBlockImplicitTerminator<
+                    "mlir::iree_compiler::IREE::GPU::YieldOp">]> {
   let summary = [{Synchronizes workers on a region of shared code.}];
   let description = [{
     This op is designed to represent synchronization of workers on the operands
@@ -92,9 +92,7 @@ def IREEGPU_BarrierRegionOp : Op<IREEGPU_Dialect, "barrier_region", [
       - Allows the option of non-vector based lowering paths.
   }];
 
-  let arguments = (ins
-    Variadic<AnyType>:$inputs
-  );
+  let arguments = (ins Variadic<AnyType>:$inputs);
   let regions = (region SizedRegion<1>:$region);
   let results = (outs Variadic<AnyType>:$results);
 
@@ -103,9 +101,8 @@ def IREEGPU_BarrierRegionOp : Op<IREEGPU_Dialect, "barrier_region", [
     $region attr-dict `:` type($results)
   }];
 
-  let builders = [
-    OpBuilder<(ins "TypeRange":$result_types, "ValueRange":$inputs)>
-  ];
+  let builders = [OpBuilder<(ins "TypeRange":$result_types,
+      "ValueRange":$inputs)>];
 
   let skipDefaultBuilders = 1;
   let hasVerifier = 1;
@@ -116,9 +113,9 @@ def IREEGPU_BarrierRegionOp : Op<IREEGPU_Dialect, "barrier_region", [
 // ValueBarrierOp
 //===----------------------------------------------------------------------===//
 
-def IREEGPU_ValueBarrierOp : Op<IREEGPU_Dialect, "value_barrier", [
-  Pure,
-  AllTypesMatch<["inputs", "results"]>]> {
+def IREEGPU_ValueBarrierOp
+    : Op<IREEGPU_Dialect,
+         "value_barrier", [Pure, AllTypesMatch<["inputs", "results"]>]> {
   let summary = [{Synchronizes workers on a value semantic tensor or vector.}];
   let description = [{
     This operation acts as a barrier on a value semantic SSA values (tensor or
@@ -134,16 +131,14 @@ def IREEGPU_ValueBarrierOp : Op<IREEGPU_Dialect, "value_barrier", [
     produces.
   }];
 
-  let arguments = (ins  Variadic<AnyRankedTensorOrVector>:$inputs);
-  let results   = (outs Variadic<AnyRankedTensorOrVector>:$results);
+  let arguments = (ins Variadic<AnyRankedTensorOrVector>:$inputs);
+  let results = (outs Variadic<AnyRankedTensorOrVector>:$results);
 
   let assemblyFormat = [{
     $inputs attr-dict `:` type($inputs)
   }];
 
-  let builders = [
-    OpBuilder<(ins "ValueRange":$inputs)>
-  ];
+  let builders = [OpBuilder<(ins "ValueRange":$inputs)>];
 
   let hasVerifier = 1;
 
@@ -169,9 +164,10 @@ def IREEGPU_ValueBarrierOp : Op<IREEGPU_Dialect, "value_barrier", [
 // YieldOp
 //===----------------------------------------------------------------------===//
 
-def IREEGPU_YieldOp : Op<IREEGPU_Dialect, "yield", [
-    Pure, ReturnLike, Terminator,
-    HasParent<"::mlir::iree_compiler::IREE::GPU::BarrierRegionOp">]> {
+def IREEGPU_YieldOp
+    : Op<IREEGPU_Dialect, "yield",
+         [Pure, ReturnLike, Terminator,
+          HasParent<"::mlir::iree_compiler::IREE::GPU::BarrierRegionOp">]> {
   let summary = [{Yield values from a iree_gpu region.}];
   let description = [{
      This operation is used to yield values from a within a region.
@@ -180,8 +176,7 @@ def IREEGPU_YieldOp : Op<IREEGPU_Dialect, "yield", [
   let arguments = (ins Variadic<AnyType>:$values);
   let builders = [OpBuilder<(ins), [{ /* nothing to do */ }]>];
 
-  let assemblyFormat =
-      [{  attr-dict ($values^ `:` type($values))? }];
+  let assemblyFormat = [{  attr-dict ($values^ `:` type($values))? }];
 }
 
 //===----------------------------------------------------------------------===//
@@ -194,10 +189,11 @@ def IREEGPU_YieldOp : Op<IREEGPU_Dialect, "yield", [
 // BufferResourceCastOp
 //===----------------------------------------------------------------------===//
 
-def IREEGPU_BufferResourceCastOp : Op<IREEGPU_Dialect, "buffer_resource_cast", [
-  Pure,
-  AllTypesMatch<["input", "result"]>]> {
-  let summary = [{Represents a cast to addr_space<7> (buffer resource) before bufferization.}];
+def IREEGPU_BufferResourceCastOp
+    : Op<IREEGPU_Dialect,
+         "buffer_resource_cast", [Pure, AllTypesMatch<["input", "result"]>]> {
+  let summary =
+      [{Represents a cast to addr_space<7> (buffer resource) before bufferization.}];
   let description = [{
     Nominal cast of a tensor to AMDGPU buffer resource memory space before
     bufferization. This op takes the parameters with which to perform the cast
@@ -212,9 +208,9 @@ def IREEGPU_BufferResourceCastOp : Op<IREEGPU_Dialect, "buffer_resource_cast", [
     // TODO: Add other parameters for casting as needed.
   }];
 
-  let arguments = (ins  AnyRankedTensor:$input,
-                        Optional<Index>:$cache_swizzle_stride);
-  let results   = (outs AnyRankedTensor:$result);
+  let arguments = (ins AnyRankedTensor:$input,
+      Optional<Index>:$cache_swizzle_stride);
+  let results = (outs AnyRankedTensor:$result);
 
   let assemblyFormat = [{
     $input oilist (`cacheSwizzleStride` `(` $cache_swizzle_stride `)` )
@@ -228,8 +224,8 @@ def IREEGPU_BufferResourceCastOp : Op<IREEGPU_Dialect, "buffer_resource_cast", [
 // GlobalLoadDMAOp
 //===----------------------------------------------------------------------===//
 
-def IREEGPU_GlobalLoadDMAOp : Op<IREEGPU_Dialect, "global_load_dma", [
-    SameVariadicOperandSize]> {
+def IREEGPU_GlobalLoadDMAOp
+    : Op<IREEGPU_Dialect, "global_load_dma", [SameVariadicOperandSize]> {
   let summary = "Does a global load DMA operation";
   let description = [{
     This operation represents a subgroup-level global load DMA operation.
@@ -246,8 +242,8 @@ def IREEGPU_GlobalLoadDMAOp : Op<IREEGPU_Dialect, "global_load_dma", [
   }];
 
   let arguments = (ins AnyMemRef:$source, Variadic<Index>:$sourceIndices,
-                       AnyMemRef:$target, Variadic<Index>:$targetIndices);
-  let results   = (outs);
+      AnyMemRef:$target, Variadic<Index>:$targetIndices);
+  let results = (outs);
 
   let assemblyFormat = [{
     $source`[` $sourceIndices `]` `->` $target `[` $targetIndices `]` attr-dict
@@ -259,11 +255,14 @@ def IREEGPU_GlobalLoadDMAOp : Op<IREEGPU_Dialect, "global_load_dma", [
 // CoalescedGatherDMAOp
 //===----------------------------------------------------------------------===//
 
-def IREEGPU_CoalescedGatherDMAOp : Op<IREEGPU_Dialect, "coalesced_gather_dma", [
-    DeclareOpInterfaceMethods<DestinationStyleOpInterface>,
-    DeclareOpInterfaceMethods<ParallelCombiningOpInterface,
-       ["getUpdatedDestinations", "getIteratingParent"]>]> {
-  let summary = "Coalesced gather DMA operation for efficient GPU memory access";
+def IREEGPU_CoalescedGatherDMAOp
+    : Op<IREEGPU_Dialect, "coalesced_gather_dma",
+         [DeclareOpInterfaceMethods<DestinationStyleOpInterface>,
+          DeclareOpInterfaceMethods<
+              ParallelCombiningOpInterface, ["getUpdatedDestinations",
+                                             "getIteratingParent"]>]> {
+  let summary =
+      "Coalesced gather DMA operation for efficient GPU memory access";
   let description = [{
     Performs a coalesced gather operation.
     This operation can exist in two forms: a tensor-based (value-semantic) form
@@ -324,11 +323,9 @@ def IREEGPU_CoalescedGatherDMAOp : Op<IREEGPU_Dialect, "coalesced_gather_dma", [
     ```
   }];
 
-  let arguments = (ins
-    AnyTypeOf<[RankedTensorOf<[Index]>, MemRefOf<[Index]>]>:$indices,
-    AnyRankedTensorOrMemRef:$source,
-    AnyRankedTensorOrMemRef:$init
-  );
+  let arguments =
+      (ins AnyTypeOf<[RankedTensorOf<[Index]>, MemRefOf<[Index]>]>:$indices,
+          AnyRankedTensorOrMemRef:$source, AnyRankedTensorOrMemRef:$init);
 
   let results = (outs AnyRankedTensorOrMemRef:$result);
 
@@ -350,6 +347,89 @@ def IREEGPU_CoalescedGatherDMAOp : Op<IREEGPU_Dialect, "coalesced_gather_dma", [
       return 0;
     }
   }];
+}
+
+//===----------------------------------------------------------------------===//
+//
+// DUG Experimental Operations
+//
+//===----------------------------------------------------------------------===//
+
+def IREEGPU_LoadTileOp
+    : Op<IREEGPU_Dialect, "load_tile_async", [SameVariadicOperandSize]> {
+  let summary =
+      "Asynchronously loads a tile from global memory into shared memory";
+  let description = [{
+    This operation represents loading a tile of data from global memory into
+    shared memory.
+
+    The operation takes a source tensor or memref in global memory, and the indices specifying
+    the location of the tile to be loaded. The indices represent the starting
+    point of the tile, and must be within the bounds of the source tensor/memref.
+
+    The tile may extend beyond the bounds of the source tensor/memref. Any
+    out-of-bounds elements are filled with the specified pad value, or zero
+    if no padding value is provided.
+
+    Note: The tile size is inferred from the types of the result.
+
+    The result tensor should be waited on using value_barrier to ensure that
+    the load has completed.
+
+    Note that the operation may or may not actually be asynchoronous, depending
+    on the backend.
+  }];
+
+  let arguments = (ins AnyRankedTensorOrMemRef:$source,
+      Variadic<Index>:$sourceIndices, Optional<AnyFloat>:$padValue);
+  let results = (outs AnyRankedTensorOrMemRef:$result);
+
+  let assemblyFormat = [{
+    $source`[` $sourceIndices `]` ( `pad` `(` $padValue^ `:` type($padValue)`)` )? attr-dict
+      `:` type($source) `->` type($result)
+  }];
+
+  let hasVerifier = 1;
+}
+
+def IREEGPU_StoreTileOp
+    : Op<IREEGPU_Dialect, "store_tile_async",
+         [SameVariadicOperandSize, AllTypesMatch<["destination", "result"]>]> {
+  let summary =
+      "Asynchronously store a tile from shared memory into global memory";
+  let description = [{
+    This operation represents storing a tile of data from shared memory into
+    global memory.
+
+    The operation takes a source tensor or memref in shared memory, a destination
+    tensor or memref in global memory, and  indices specifying
+    the location of the tile to be stored. The indices represent the starting
+    point of the tile, and must be within the bounds of the destination tensor/memref.
+
+    The tile may extend beyond the bounds of the destination tensor/memref. Any
+    out-of-bounds elements are ignored.
+
+    Note: The tile size is inferred from the types of the source.
+
+    The result tensor should be waited on using value_barrier to ensure that
+    the store has completed.
+
+    Note that the operation may or may not actually be asynchoronous, depending
+    on the backend.
+  }];
+
+  let arguments = (ins AnyRankedTensorOrMemRef:$source,
+      AnyRankedTensorOrMemRef:$destination,
+      Variadic<Index>:$destinationIndices);
+
+  let results = (outs AnyRankedTensorOrMemRef:$result);
+
+  let assemblyFormat = [{
+    $source `,` $destination`[` $destinationIndices `]` attr-dict
+      `:` type($source) `to` type($destination)
+  }];
+
+  let hasVerifier = 1;
 }
 
 #endif // IREE_CODEGEN_DIALECT_IREEGPUOPS

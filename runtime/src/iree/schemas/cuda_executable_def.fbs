@@ -25,6 +25,12 @@ enum BindingBits:uint64 (bit_flags) {
   INDIRECT = 1,  // 1u << 1
 }
 
+// Describes tensor map objects required for TMA usage within a kernel module
+table TensorMap {
+  binding_slot:uint32; // Binding slot the tensor map is associated with
+  box_dims:[uint32]; // Dimensions of the tensor tile box in shared memory
+}
+
 // Information about an exported function on the executable.
 table ExportDef {
   // Ordinal of the shader library containing the entry point in the executable
@@ -45,6 +51,9 @@ table ExportDef {
 
   // Binding count and flags for each binding.
   binding_flags:[BindingBits];
+
+  // Tensor map objects used by this kernel (sm_90+)
+  tensor_maps:[TensorMap];
 
   // Optional debug information related to the export.
   debug_info:iree.hal.debug.ExportDef;

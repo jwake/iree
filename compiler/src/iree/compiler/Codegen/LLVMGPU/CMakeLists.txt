@@ -88,6 +88,7 @@ iree_cc_library(
     "LLVMGPUVectorDistribute.cpp"
     "LLVMGPUVectorLowering.cpp"
     "LLVMGPUVectorToGPU.cpp"
+    "LLVMGPUFixReductionsInSharedMemory.cpp"
     "Passes.cpp"
     "ROCDLAnnotateKernelForTranslation.cpp"
     "ROCDLBufferInstructionsOptimization.cpp"

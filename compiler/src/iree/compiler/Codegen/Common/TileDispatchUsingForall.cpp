@@ -4,6 +4,7 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <cstddef>
 #include "iree/compiler/Codegen/Common/TileAndFuseUtils.h"
 #include "iree/compiler/Codegen/Common/Transforms.h"
 #include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenDialect.h"
@@ -11,21 +12,36 @@
 #include "iree/compiler/Codegen/Utils/Utils.h"
 #include "iree/compiler/Dialect/LinalgExt/IR/LinalgExtDialect.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Support/Debug.h"
+#include "mlir/Analysis/DataFlow/ConstantPropagationAnalysis.h"
+#include "mlir/Analysis/DataFlow/DeadCodeAnalysis.h"
+#include "mlir/Analysis/DataFlow/IntegerRangeAnalysis.h"
+#include "mlir/Analysis/DataFlowFramework.h"
 #include "mlir/Dialect/Affine/IR/AffineOps.h"
+#include "mlir/Dialect/Arith/Transforms/Passes.h"
+#include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/Linalg/Transforms/Transforms.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/MemRef/Transforms/Transforms.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/SCF/Transforms/TileUsingInterface.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Tensor/Transforms/Transforms.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
 #include "mlir/IR/OpDefinition.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
+#include "mlir/Support/LLVM.h"
 #include "mlir/Support/WalkResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #define DEBUG_TYPE "tile-and-distribute-to-workgroups-using-forall-op"
+#define DBGS() (llvm::dbgs() << "[" DEBUG_TYPE "]: ")
+#define LDBG(X) LLVM_DEBUG(DBGS() << X << "\n")
 
 namespace mlir::iree_compiler {
 
@@ -33,6 +49,201 @@ namespace mlir::iree_compiler {
 #include "iree/compiler/Codegen/Common/Passes.h.inc"
 
 namespace {
+
+
+struct ReplaceExtractThenFillPattern : public OpRewritePattern<linalg::FillOp> {
+  using OpRewritePattern<linalg::FillOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(linalg::FillOp fillOp,
+                                PatternRewriter &rewriter) const override {
+    // if (auto extractSliceOp =
+    //         fillOp.output().getDefiningOp<tensor::ExtractSliceOp>()) {
+
+    //   auto tensorType =
+    //       mlir::cast<RankedTensorType>(extractSliceOp.getResult().getType());
+
+    //   auto sharedMemoryAttr = rewriter.getAttr<mlir::gpu::AddressSpaceAttr>(
+    //       mlir::gpu::AddressSpace::Workgroup);
+    //   // auto sharedMemTensorType = mlir::RankedTensorType::get(
+
+    //   auto op = rewriter.create<bufferization::AllocTensorOp>(
+    //       fillOp.getLoc(), tensorType, extractSliceOp.getDynamicSizes());
+    //   op.setMemorySpaceAttr(sharedMemoryAttr);
+    //   rewriter.replaceOpWithNewOp<linalg::FillOp>(fillOp, fillOp.getInputs(),
+    //                                               op.getResult());
+    //   return success();
+
+    // } else {
+    return failure();
+    // }
+  }
+};
+
+struct PromoteTilePattern : public OpRewritePattern<scf::ForallOp> {
+  using OpRewritePattern<scf::ForallOp>::OpRewritePattern;
+
+  LogicalResult valueIsaWorkgroupTensor(ValueRange value) const {
+    llvm::SmallVector<Value, 8> worklist;
+    llvm::SmallSet<Operation *, 32> seen;
+    for (auto v : value) {
+      worklist.push_back(v);
+    }
+
+    while (!worklist.empty()) {
+      Value v = worklist.pop_back_val();
+      Operation *o = v.getDefiningOp();
+      if (seen.contains(o))
+        continue;
+
+      seen.insert(o);
+      LDBG("examining op " << *o);
+      auto result =
+          TypeSwitch<Operation *, LogicalResult>(o)
+              .Case<linalg::FillOp>([&](linalg::FillOp fillOp) {
+                LDBG("encountered fill op, adding operands to worklist.. ");
+                for (auto in : fillOp.getDpsInputs()) {
+                  worklist.push_back(in);
+                }
+                return success();
+              })
+              .Case<tensor::ExtractSliceOp>(
+                  [&](tensor::ExtractSliceOp extractSliceOp) {
+                    LDBG("encountered extract slice op, adding operands to "
+                         "worklist..");
+                    worklist.push_back(extractSliceOp.getSource());
+
+                    return success();
+                  })
+              .Case<linalg::CopyOp>([&](linalg::CopyOp copyOp) {
+                LDBG("encountered copy op, adding operands to worklist..");
+                for (auto in : copyOp.getDpsInputs()) {
+                  worklist.push_back(in);
+                }
+                return success();
+              })
+              .Case<bufferization::AllocTensorOp>(
+                  [&](bufferization::AllocTensorOp allocTensorOp) {
+                    auto memorySpace = allocTensorOp.getMemorySpace();
+                    if (!memorySpace.has_value()) {
+                      LDBG("found an empty memory space!");
+                      return failure();
+                    }
+
+                    if (auto addressSpaceAttr =
+                            mlir::dyn_cast<gpu::AddressSpaceAttr>(
+                                memorySpace.value())) {
+                      if (addressSpaceAttr.getValue() ==
+                          gpu::AddressSpace::Workgroup)
+                        return success();
+                    }
+
+                    LDBG("found an incorrect memory space!");
+                    return failure();
+                  })
+              .Default([](auto) {
+                LDBG("unrecognised op, assuming it's not");
+                return failure();
+              });
+
+      if (failed(result)) {
+        LDBG("it's not a workgroup tensor!");
+        return failure();
+      }
+    }
+    LDBG("yep, it is!");
+    return success();
+  }
+
+  LogicalResult matchAndRewrite(scf::ForallOp forallOp,
+                                PatternRewriter &rewriter) const override {
+    rewriter.startOpModification(forallOp);
+    auto inits = forallOp.getInitsMutable();
+    SmallVector<Attribute> mappingAttrs(forallOp.getMappingAttr().getValue());
+    int64_t mappingSize = mappingAttrs.size();
+
+    for (int i = 0; i < mappingSize; i++) {
+      if (auto attr =
+              mlir::dyn_cast<mlir::gpu::GPUThreadMappingAttr>(mappingAttrs[i]))
+        continue;
+
+      LDBG("attribute " << i << " was not a gpu thread attribute, giving up");
+      rewriter.cancelOpModification(forallOp);
+      return failure();
+    }
+
+    bool madeChanges = false;
+    for (auto &init : inits) {
+      auto definingOp = init.get().getDefiningOp();
+      if (auto extractSliceOp =
+              mlir::dyn_cast_if_present<tensor::ExtractSliceOp>(definingOp)) {
+        // if it's already a workgroup tensor, leave it alone
+        LDBG("checking to see if the source of "
+             << extractSliceOp << " is already in a workgroup tensor");
+        if (succeeded(valueIsaWorkgroupTensor(extractSliceOp.getSource())))
+          continue;
+
+        // See if the use-def chain leads back to a pre-existing workgroup
+        // tensor through single-use ops
+
+        // promote the output of the extract slice to a concrete tensor in GPU
+        // shared memory
+        auto tensorType =
+            mlir::cast<RankedTensorType>(extractSliceOp.getResult().getType());
+
+        auto sharedMemoryAttr = rewriter.getAttr<mlir::gpu::AddressSpaceAttr>(
+            mlir::gpu::AddressSpace::Workgroup);
+        // auto sharedMemTensorType = mlir::RankedTensorType::get(
+
+        auto op = rewriter.create<bufferization::AllocTensorOp>(
+            forallOp.getLoc(), tensorType, extractSliceOp.getDynamicSizes());
+        op.setMemorySpaceAttr(sharedMemoryAttr);
+
+        auto copyOp = rewriter.create<linalg::CopyOp>(
+            forallOp.getLoc(), tensorType, extractSliceOp.getResult(),
+            op.getResult());
+
+        init.set(copyOp.getResult(0));
+
+        madeChanges = true;
+      } else if (auto emptyOp =
+                     mlir::dyn_cast_if_present<tensor::EmptyOp>(definingOp)) {
+        // promote the output of the empty op to a concrete tensor in GPU shared
+        // memory
+        auto shape =
+            mlir::cast<RankedTensorType>(emptyOp.getResult().getType());
+        auto sharedMemoryAttr = rewriter.getAttr<mlir::gpu::AddressSpaceAttr>(
+            mlir::gpu::AddressSpace::Workgroup);
+        // auto sharedMemTensorType = mlir::RankedTensorType::get(
+
+        auto op = rewriter.create<bufferization::AllocTensorOp>(
+            forallOp.getLoc(), shape, emptyOp.getDynamicSizes());
+        op.setMemorySpaceAttr(sharedMemoryAttr);
+        auto fillOp = rewriter.create<linalg::FillOp>(
+            forallOp.getLoc(),
+            rewriter
+                .create<arith::ConstantOp>(
+                    forallOp.getLoc(), shape.getElementType(),
+                    rewriter.getFloatAttr(shape.getElementType(), 0.0))
+                .getResult(),
+            op.getResult());
+        rewriter.startOpModification(forallOp);
+        init.set(fillOp.getResult(0));
+        rewriter.finalizeOpModification(forallOp);
+        rewriter.replaceOp(emptyOp, fillOp);
+        madeChanges = true;
+      } else {
+        LDBG("init value not from extract slice or empty op, giving up");
+      }
+    }
+    if (madeChanges) {
+      rewriter.finalizeOpModification(forallOp);
+      return success();
+    } else {
+      rewriter.cancelOpModification(forallOp);
+      return failure();
+    }
+  }
+};
 
 struct TileAndDistributeToWorkgroupsUsingForallOpPass final
     : public impl::TileAndDistributeToWorkgroupsUsingForallOpPassBase<
@@ -75,6 +286,7 @@ getTiledAndDistributionInfo(RewriterBase &rewriter,
     }
   }
   if (!tilableOp) {
+    LLVM_DEBUG(llvm::dbgs() << "no tilable op found!");
     // There is no lowering config. Return `null`.
     return TilingInfo{nullptr, {}, {}};
   }
@@ -138,6 +350,9 @@ getTiledAndDistributionInfo(RewriterBase &rewriter,
     }
   }
 
+  LLVM_DEBUG(llvm::dbgs() << "getTiledAndDistributionInfo(): tile sizes: ";
+             llvm::interleaveComma(tileSizes, llvm::dbgs());
+             llvm::dbgs() << "\n";);
   return TilingInfo{tilableOp, tileSizes, interchange};
 }
 
@@ -197,6 +412,9 @@ static bool isAllowedToFailOnCunsumerFusion(Operation *op) {
 /// loops, except the ops that are allowed to stay outside.
 static bool verifyComputeOpsAfterDistribution(FunctionOpInterface funcOp) {
   WalkResult res = funcOp.walk<WalkOrder::PreOrder>([&](Operation *op) {
+    if (op == funcOp) {
+      return WalkResult::advance();
+    }
     if (isa<scf::ForallOp>(op) || !isComputeOp(op)) {
       return WalkResult::skip();
     }
@@ -228,7 +446,8 @@ void TileAndDistributeToWorkgroupsUsingForallOpPass::runOnOperation() {
   mlir::FunctionOpInterface funcOp = getOperation();
   auto *context = &getContext();
   SmallVector<Operation *> computeOps = getComputeOps(funcOp);
-
+  Operation *rootTiledOp = nullptr;
+  bool needsCheck = false;
   IRRewriter rewriter(context);
   FailureOr<TilingInfo> tilingInfo =
       getTiledAndDistributionInfo(rewriter, computeOps);
@@ -243,7 +462,9 @@ void TileAndDistributeToWorkgroupsUsingForallOpPass::runOnOperation() {
   mlir::DominanceInfo dominanceInfo(tilableOp);
   llvm::SmallDenseSet<Operation *> tiledAndFusedOps;
   collectTiledAndFusedOps(tilableOp, tiledAndFusedOps);
-
+  // for (auto o: computeOps) {
+  //     tiledAndFusedOps.insert(o);
+  // }
   llvm::DenseSet<Operation *> yieldReplacementsFor;
   for (auto op : tiledAndFusedOps) {
     // Require replacement for values that are used after the main tilable op or
@@ -258,6 +479,11 @@ void TileAndDistributeToWorkgroupsUsingForallOpPass::runOnOperation() {
         })) {
       yieldReplacementsFor.insert(op);
     }
+  }
+  LDBG("selected root op is " << tilableOp << "\n");
+  LDBG("yielding replacements for:\n");
+  for (auto op : yieldReplacementsFor) {
+    LDBG("  " << *op);
   }
   SmallVector<Attribute> deviceMappingAttribute =
       getMapping(context, tilingInfo->tileSizes);
@@ -324,9 +550,9 @@ void TileAndDistributeToWorkgroupsUsingForallOpPass::runOnOperation() {
           bool isDestinationOperand)
       -> std::optional<scf::SCFTileAndFuseOptions::ControlFnResult> {
     Operation *owner = originalProducer.getOwner();
-    if (isa<tensor::PadOp>(owner)) {
-      return std::nullopt;
-    }
+    // if (isa<tensor::PadOp>(owner)) {
+    //   return std::nullopt;
+    // }
     bool yieldProducerReplacement = yieldReplacementsFor.contains(owner);
     return scf::SCFTileAndFuseOptions::ControlFnResult{
         yieldProducerReplacement};
@@ -354,6 +580,7 @@ void TileAndDistributeToWorkgroupsUsingForallOpPass::runOnOperation() {
       funcOp.emitOpError("tile and fuse greedily failed");
       return signalPassFailure();
     }
+    rootTiledOp = tileAndFuseResult->tiledAndFusedOps.front();
     for (auto [origValue, replacement] : tileAndFuseResult->replacements) {
       Value replacementCopy = replacement;
       rewriter.replaceUsesWithIf(origValue, replacement, [&](OpOperand &use) {
@@ -364,6 +591,7 @@ void TileAndDistributeToWorkgroupsUsingForallOpPass::runOnOperation() {
     }
     std::swap(tileAndFuseResult->loops, tilingLoops);
 
+    LDBG("looking for additional fusion opportunities\n");
     FailureOr<std::queue<Operation *>> newFusionOpportunities =
         fuseConsumersIntoForall(
             rewriter, tileAndFuseResult->tiledAndFusedOps.getArrayRef(),
@@ -371,13 +599,10 @@ void TileAndDistributeToWorkgroupsUsingForallOpPass::runOnOperation() {
               return tiledAndFusedOps.contains(op);
             });
     if (failed(newFusionOpportunities)) {
-      // Continue the work if the failure is allowed.
-      if (!verifyComputeOpsAfterDistribution(funcOp)) {
-        tileAndFuseResult->tiledAndFusedOps.front()->emitOpError(
-            "failed to fuse consumers");
-        return signalPassFailure();
-      }
+      needsCheck = true;
     } else {
+      LDBG("found " << newFusionOpportunities->size()
+                    << " new fusion opportunities\n");
       // Because we restrict to at most a single tilable consumer for yielding
       // a replacement, no new fusion opportunities will yield a replacement,
       // meaning there is no need to run consumer fusion again afterwards.
@@ -426,6 +651,18 @@ void TileAndDistributeToWorkgroupsUsingForallOpPass::runOnOperation() {
     }
   }
 
+  if (needsCheck) {
+    LDBG("Verifying that all compute ops are distributed..\n");
+    if (!verifyComputeOpsAfterDistribution(funcOp)) {
+      rootTiledOp->emitOpError(
+          "not all compute ops are within scf.forall distribution loops");
+      return signalPassFailure();
+    }
+  }
+  if (true) {
+    LDBG(funcOp);
+
+  }
   return;
 }
 std::unique_ptr<InterfacePass<mlir::FunctionOpInterface>>

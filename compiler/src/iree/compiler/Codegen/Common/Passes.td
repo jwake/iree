@@ -866,6 +866,10 @@ def TileAndDistributeToWorkgroupsUsingForallOpPass :
     "IREE::LinalgExt::IREELinalgExtDialect",
     "scf::SCFDialect",
     "tensor::TensorDialect",
+    "bufferization::BufferizationDialect",
+    "gpu::GPUDialect",
+    "linalg::LinalgDialect",
+    "arith::ArithDialect"
   ];
   let options = [
     Option<"transposeWorkgroup", "transpose-workgroup", "bool", /*default=*/"false",

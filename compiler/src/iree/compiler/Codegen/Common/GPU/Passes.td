@@ -70,6 +70,15 @@ def GPUDistributeCopyUsingForallPass :
   ];
 }
 
+def GPULowerCopyToNVGPUPass :
+    InterfacePass<"iree-codegen-gpu-lower-copy-to-nvgpu", "mlir::FunctionOpInterface"> {
+  let summary = "Pass to lower copies to NVGPU async copies.";
+  let dependentDialects = [
+    "::mlir::affine::AffineDialect", "::mlir::gpu::GPUDialect", "::mlir::scf::SCFDialect",
+    "::mlir::nvgpu::NVGPUDialect", "::mlir::NVVM::NVVMDialect", "::mlir::LLVM::LLVMDialect"
+  ];
+}
+
 def GPULowerToGlobalLoadsPass :
     InterfacePass<"iree-codegen-gpu-lower-to-global-loads", "mlir::FunctionOpInterface"> {
   let summary = "Emit direct global loads instructions.";

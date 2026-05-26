@@ -5,12 +5,19 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
 #include "iree/compiler/Codegen/Common/GPU/Passes.h"
+#include "iree/compiler/Codegen/Dialect/Codegen/IR/IREECodegenAttrs.h"
 #include "iree/compiler/Codegen/Transforms/Transforms.h"
 #include "iree/compiler/Codegen/Utils/GPUUtils.h"
+#include "llvm/Support/Debug.h"
+#include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/ControlFlow/IR/ControlFlow.h"
 #include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/Utils/IndexingUtils.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/OperationSupport.h"
+#include "mlir/IR/PatternMatch.h"
 #include "mlir/Interfaces/FunctionInterfaces.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
@@ -38,11 +45,18 @@ static LivenessRange getLivenessRange(memref::AllocOp alloc,
   Operation *begin = nullptr, *end = nullptr;
   SmallVector<Operation *> workList;
   workList.push_back(alloc);
+  // LLVM_DEBUG(llvm::dbgs() << "alloc " << alloc << "\n");
   while (!workList.empty()) {
+
     Operation *op = workList.pop_back_val();
     for (auto user : op->getUsers()) {
+      // LLVM_DEBUG(llvm::dbgs() << "\t- used by " << *user << "\n");
       if (isa<ViewLikeOpInterface, arith::SelectOp>(user)) {
         workList.push_back(user);
+        continue;
+      }
+      if (isa<memref::DeallocOp>(user)) {
+        // let's just ignore these.
         continue;
       }
       Operation *userAncestor = parentRegion.findAncestorOpInRegion(*user);
@@ -50,11 +64,14 @@ static LivenessRange getLivenessRange(memref::AllocOp alloc,
         begin = end = userAncestor;
         continue;
       }
+
+      if (userAncestor) {
       if (dominanceInfo.dominates(end, userAncestor)) {
         end = userAncestor;
       }
       if (dominanceInfo.dominates(userAncestor, begin)) {
         begin = userAncestor;
+      }
       }
     }
   }
@@ -97,9 +114,25 @@ static LogicalResult populateLivenessRanges(
     return failure();
   }
 
+  // Find a workgroup-distributed region, if present
+  Region *region = &rootOp->getRegion(0);
+  rootOp->walk([&](scf::ForallOp op) {
+    auto mapping = op.getMapping();
+    if (mapping) {
+      if (llvm::all_of(mapping.value().getValue(), [&](const Attribute &attr) {
+            return isa<gpu::GPUBlockMappingAttr>(attr) ||
+                   isa<IREE::Codegen::WorkgroupMappingAttr>(attr);
+          })) {
+        region = &op.getBodyRegion(0);
+      }
+      return WalkResult::interrupt();
+    }
+    return WalkResult::advance();
+  });
+
   for (memref::AllocOp alloc : sharedMemAllocs) {
     LivenessRange livenessRange =
-        getLivenessRange(alloc, dominanceInfo, rootOp->getRegion(0));
+        getLivenessRange(alloc, dominanceInfo, *region);
     livenessMap.insert(std::make_pair(alloc, livenessRange));
     allocs.push_back(alloc);
   }
@@ -200,6 +233,63 @@ getAliasGroupLivenessRange(AliasGroup group, DominanceInfo &dominanceInfo,
   return {begin, end};
 }
 
+llvm::MapVector<int64_t, SetVector<Operation *>>
+buildCompatibleSet(DenseMap<Operation *, LivenessRange> livenessMap,
+                   SmallVector<memref::AllocOp> allocs,
+                   DominanceInfo &dominanceInfo) {
+  llvm::MapVector<int64_t, SetVector<Operation *>> compatibleSet;
+  for (auto alloc : allocs) {
+    ShapedType allocType = cast<ShapedType>(alloc.getType());
+    int64_t allocSize =
+        (allocType.getElementTypeBitWidth() / 8) *
+        llvm::accumulate(allocType.getShape(), 1, std::multiplies<>());
+
+    SetVector<Operation *> &typeSet = compatibleSet[allocSize];
+    typeSet.insert(alloc);
+  }
+
+  LLVM_DEBUG(for (auto it : compatibleSet) {
+    llvm::dbgs() << "Compatible allocs of size " << it.first
+                 << " bytes: " << it.second.size() << "\n";
+  });
+  return compatibleSet;
+}
+
+llvm::MapVector<Operation *, SetVector<Operation *>> buildDisjointAllocationSet(
+    llvm::MapVector<int64_t, SetVector<Operation *>> &compatibleAllocs,
+    DenseMap<Operation *, LivenessRange> livenessMap,
+    SmallVector<memref::AllocOp> allocs, DominanceInfo &dominanceInfo) {
+  llvm::MapVector<Operation *, SetVector<Operation *>> disjointAllocs;
+
+  // build disjoint liveness sets of each compatibly-sized alloc
+  for (auto it : compatibleAllocs) {
+    // int64_t size = it.first;
+    SetVector<Operation *> &typeSet = it.second;
+    for (Operation *allocOp : typeSet) {
+      memref::AllocOp alloc = dyn_cast<memref::AllocOp>(allocOp);
+      LivenessRange allocLiveness = livenessMap[alloc];
+      SetVector<Operation *> &disjointSet = disjointAllocs[alloc];
+      for (Operation *otherOp : typeSet) {
+        if (otherOp == allocOp) {
+          continue;
+        }
+        if (!livenessMap.contains(otherOp)) {
+          continue;
+        }
+        LivenessRange otherLiveness = livenessMap[otherOp];
+        if (!otherLiveness.first || otherLiveness.second)
+          continue;
+        if (!livenessRangesOverlap(allocLiveness, otherLiveness, dominanceInfo,
+                                   nullptr)) {
+          disjointSet.insert(otherOp);
+        }
+      }
+    }
+  }
+
+  return disjointAllocs;
+}
+
 namespace {
 struct GPUReuseSharedMemoryAllocsPass final
     : impl::GPUReuseSharedMemoryAllocsPassBase<GPUReuseSharedMemoryAllocsPass> {
@@ -207,21 +297,127 @@ struct GPUReuseSharedMemoryAllocsPass final
   void runOnOperation() override {
     FunctionOpInterface funcOp = getOperation();
 
-    // Map for storing the liveness range of each buffer. Because this pass only
-    // considers functions with a single block and no control flow, this can
-    // just be a pair of operations representing the first and last use of the
-    // buffer.
+    // Map for storing the liveness range of each buffer. Because this pass
+    // only considers functions with a single block and no control flow,
+    // this can just be a pair of operations representing the first and last
+    // use of the buffer.
     DenseMap<Operation *, LivenessRange> livenessMap;
     SmallVector<memref::AllocOp> allocs;
 
     DominanceInfo dominanceInfo(funcOp);
-    // If the funcOp does not meet the conditions for the analysis, do nothing.
+    // If the funcOp does not meet the conditions for the analysis, do
+    // nothing.
     if (failed(populateLivenessRanges(funcOp, livenessMap, allocs,
                                       dominanceInfo))) {
       LLVM_DEBUG(llvm::dbgs() << "populateLivenessRanges failed.\n");
       return;
     }
 
+    auto compatibleSet = buildCompatibleSet(livenessMap, allocs, dominanceInfo);
+    auto disjointAllocs = buildDisjointAllocationSet(compatibleSet, livenessMap,
+                                                     allocs, dominanceInfo);
+    llvm::MapVector<Operation *, Operation *> replacements;
+    for (auto it : disjointAllocs) {
+      auto alloc = it.first;
+      SetVector<Operation *> &disjointSet = it.second;
+      Operation *lastAlloc = alloc;
+      if (!replacements.contains(alloc))
+        replacements[alloc] = alloc;
+      for (Operation *disjointAlloc : disjointSet) {
+        auto entry = disjointAllocs.find(disjointAlloc);
+        if (entry == disjointAllocs.end() ||
+            !entry->second.contains(lastAlloc)) {
+          // need a new one
+          lastAlloc = disjointAlloc;
+        }
+
+        if (!replacements.contains(disjointAlloc) &&
+            lastAlloc != disjointAlloc) {
+          replacements[disjointAlloc] = lastAlloc;
+        }
+      }
+    }
+    int unique = llvm::count_if(replacements,
+                                [](auto it) { return it.first == it.second; });
+    LLVM_DEBUG(llvm::dbgs()
+               << " making " << replacements.size() << " replacements ("
+               << unique << " unique allocs remaining)\n");
+
+    OpBuilder builder(funcOp->getContext());
+    for (auto it : replacements) {
+      if (it.first == it.second) {
+        continue;
+      }
+      // LLVM_DEBUG(llvm::dbgs() << " - replacing " << it.first << " with "
+      //                         << it.second << "\n");
+    }
+    SmallVector<Operation *> toErase;
+    for (auto it : llvm::make_filter_range(
+             replacements, [](auto it) { return it.first != it.second; })) {
+      OpBuilder::InsertionGuard guard(builder);
+      auto allocOp = it.first;
+      auto replacement = it.second;
+
+      builder.setInsertionPointAfter(replacement);
+
+      SmallVector<int64_t, 4> staticShape;
+      SmallVector<int64_t, 4> strides;
+      int64_t offset = 0;
+
+      MemRefType outType = cast<MemRefType>(allocOp->getResult(0).getType())
+                               .canonicalizeStridedLayout();
+      auto allocShape = outType.getShape();
+      strides = computeStrides(allocShape);
+
+      // We may need to insert a memref cast if the shape isn't the same
+      if (allocOp->getResult(0).getType() !=
+          replacement->getResult(0).getType()) {
+
+        replacement = builder.create<memref::ReinterpretCastOp>(
+            allocOp->getLoc(),
+            cast<MemRefType>(allocOp->getResult(0).getType()),
+            replacement->getResult(0), offset, allocShape, strides,
+            SmallVector<NamedAttribute>());
+      }
+
+      Value old = allocOp->getResult(0);
+      Value newValue = replacement->getResult(0);
+      // LLVM_DEBUG(llvm::dbgs() << "replacing use of " << *allocOp << ":");
+      for (auto &use : old.getUses()) {
+        Operation *owner = use.getOwner();
+
+        // LLVM_DEBUG(llvm::dbgs() << " replacing in " << *owner << "..");
+        if (isa<memref::DeallocOp>(owner)) {
+          // LLVM_DEBUG(llvm::dbgs() << " it's a dealloc, delete it entirely");
+          toErase.push_back(owner);
+        }
+
+        // owner->replaceAllUsesWith(ValueRange{replacement});
+        // LLVM_DEBUG(llvm::dbgs() << " result is " << *owner);
+      }
+      // LLVM_DEBUG(llvm::dbgs() << "\n");
+      allocOp->replaceAllUsesWith(ArrayRef<Value>{newValue});
+      toErase.push_back(allocOp);
+      // allocOp->erase();
+    }
+
+
+    for (Operation *op : toErase) {
+      if (op->getUsers().empty())
+      op->erase();
+    }
+    funcOp->dumpPretty();
+
+    // RewritePatternSet patterns(&getContext());
+    // memref::popu
+    // // patterns.add<ReuseSharedMemoryPattern>(&getContext(), replacements);
+    // if (failed(applyPatternsGreedily(funcOp, std::move(patterns)))) {
+    //   signalPassFailure();
+    // }
+
+    return;
+#if false
+    LLVM_DEBUG(llvm::dbgs() << "building liveness alias groups\n");
     // Vector of aliasGroups with non-overlapping liveness ranges.
     Block *entryBlock = &(*funcOp.getBlocks().begin());
     SmallVector<AliasGroup> aliasGroups =
@@ -233,6 +429,7 @@ struct GPUReuseSharedMemoryAllocsPass final
       return;
     }
 
+    LLVM_DEBUG(llvm::dbgs() << "applying groups\n");
     // We may need to add extra barriers to make sure we are done writing or
     // reading from the previous alias group before starting a new one.
     SmallVector<LivenessRange> aliasGroupLivenessRanges;
@@ -240,8 +437,8 @@ struct GPUReuseSharedMemoryAllocsPass final
       aliasGroupLivenessRanges.push_back(
           getAliasGroupLivenessRange(group, dominanceInfo, livenessMap));
     }
-    // Add a barrier at the start of the LivenessRange of any AliasGroup that
-    // has a preceding AliasGroup.
+    // Add a barrier at the start of the LivenessRange of any AliasGroup
+    // that has a preceding AliasGroup.
     OpBuilder builder(funcOp->getContext());
     for (size_t groupIdx = 0; groupIdx < aliasGroups.size(); groupIdx++) {
       OpBuilder::InsertionGuard guard(builder);
@@ -260,8 +457,12 @@ struct GPUReuseSharedMemoryAllocsPass final
       }
     }
 
+    LLVM_DEBUG(llvm::dbgs() << "packing allocs\n");
     // Pack all the allocations into one i8 alloc.
     packAllocs(builder, funcOp, aliasGroups);
+
+    LLVM_DEBUG(llvm::dbgs() << "all done!\n");
+#endif
   }
 };
 } // namespace

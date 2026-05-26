@@ -20,7 +20,7 @@
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 
 #define DEBUG_TYPE "iree-codegen-concretize-pad-result-shape"
-
+#define LDBG(x) LLVM_DEBUG(llvm::dbgs() << x << "\n")
 namespace mlir::iree_compiler {
 
 #define GEN_PASS_DEF_CONCRETIZEPADRESULTSHAPEPASS
@@ -109,6 +109,7 @@ struct ConcretizePadResultShape final : public OpRewritePattern<tensor::PadOp> {
                           /*numResultSyms=*/numDims + numSyms);
 
         affine::canonicalizeMapAndOperands(&map, &valueSizes);
+        LDBG("canonical map is " << map);
         cstExpr = dyn_cast<AffineConstantExpr>(map.getResult(0));
       }
       if (!cstExpr)

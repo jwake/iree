@@ -458,6 +458,7 @@ movePrecedingOpsIntoDispatchRegion(RewriterBase &rewriter,
   // New values that are yielded from dispatch.
   SmallVector<Value> yieldedResults;
 
+  llvm::SetVector<Operation *> preserved;
   llvm::SetVector<Operation *> targetSet;
   targetSet.insert(targets.begin(), targets.end());
 
@@ -479,6 +480,10 @@ movePrecedingOpsIntoDispatchRegion(RewriterBase &rewriter,
             return !regionOp->isProperAncestor(user) && !targetSet.count(user);
           });
       if (hasUsesOutsideOfRegion) {
+        // if (mlir::isa<tensor::PadOp>(target)) {
+        //     preserved.insert(target);
+        //     continue;
+        // }
         replacedValues.push_back(result);
         yieldedResults.push_back(clonedTarget->getResult(index));
         OpBuilder::InsertionGuard guard(rewriter);
@@ -511,7 +516,9 @@ movePrecedingOpsIntoDispatchRegion(RewriterBase &rewriter,
     rewriter.replaceAllUsesWith(replacedVal, replacements[index]);
   }
   for (auto target : llvm::reverse(targets)) {
+      if (!preserved.contains(target)) {
     rewriter.eraseOp(target);
+      }
   }
   return newRegionOp.value();
 }
@@ -875,6 +882,10 @@ bool isClonableIntoDispatchOp(Operation *op,
   // should be cloned into the dispatch.
   if (options.aggressive && isScatterIndicesGenerator(op)) {
     return true;
+  }
+
+  if (options.aggressive && isa<tensor::PadOp>(op)) {
+      return true;
   }
 
   if (isa<IREE::LinalgExt::GatherOp>(op)) {

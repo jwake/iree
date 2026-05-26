@@ -856,16 +856,18 @@ TraversalResult Explorer::walkDefiningOps(Value value, ResultWalkFn fn,
                             << regionOp->getName().getStringRef() << "\n");
     return walkReturnOperands(
         regionOp.getOperation(), [&](OperandRange returnOperands) {
-          auto returnOperand = returnOperands[idx];
-          LLVM_DEBUG({
-            llvm::dbgs() << "   + queuing ";
-            returnOperand.getParentBlock()->printAsOperand(llvm::dbgs(),
-                                                           asmState);
-            llvm::dbgs() << " return value ";
-            returnOperand.printAsOperand(llvm::dbgs(), asmState);
-            llvm::dbgs() << "\n";
-          });
-          worklist.insert(returnOperand);
+          if (returnOperands.size() > idx - 1) {
+            auto returnOperand = returnOperands[idx];
+            LLVM_DEBUG({
+              llvm::dbgs() << "   + queuing ";
+              returnOperand.getParentBlock()->printAsOperand(llvm::dbgs(),
+                                                            asmState);
+              llvm::dbgs() << " return value ";
+              returnOperand.printAsOperand(llvm::dbgs(), asmState);
+              llvm::dbgs() << "\n";
+            });
+            worklist.insert(returnOperand);
+          }
           return WalkResult::advance();
         });
   };
